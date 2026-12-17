@@ -236,34 +236,89 @@ jobs:
           actual="$(printf '%s\n' "$actual" | awk 'NR == 1 && $1 == "Xray" {print $2}')"
           [ "$actual" = "$expected" ] || { echo "Xray version mismatch"; exit 1; }
 
-          if command -v apk >/dev/null 2>&1; then
-              apk update
-              apk add --allow-untrusted depends/*.apk
-              apk add --allow-untrusted main/*.apk
-          elif command -v opkg >/dev/null 2>&1; then
+          fail() { echo "PassWall: $*" >&2; exit 1; }
+          installed() {
+              opkg status "$1" 2>/dev/null | grep -q '^Status: .* installed$'
+          }
+
+          # 按包格式选择管理器。fw4 和 iptables 兼容工具可能同时存在。
+          keep_xray=0
+          set -- main/*.ipk
+          if [ -f "$1" ]; then
+              command -v opkg >/dev/null 2>&1 || fail "此 IPK 安装包需要 opkg"
               opkg update
-              opkg install iptables-mod-tproxy iptables-mod-socket \
-                iptables-mod-iprange iptables-mod-conntrack-extra
-              opkg install depends/*.ipk
-              opkg install main/*.ipk
+              if command -v fw4 >/dev/null 2>&1 || installed firewall4; then
+                  backend=nftables
+                  modules="kmod-nft-socket kmod-nft-tproxy kmod-nft-nat kmod-nf-reject kmod-nf-reject6"
+              elif command -v fw3 >/dev/null 2>&1 || installed firewall; then
+                  backend=iptables
+                  modules="iptables-mod-tproxy iptables-mod-socket iptables-mod-iprange iptables-mod-conntrack-extra iptables-mod-extra kmod-ipt-nat"
+              else
+                  fail "未识别到 fw4 或 fw3，请先检查防火墙"
+              fi
+              echo "PassWall firewall: $backend"
+              # 只在本机已验证的 H5000M 环境复用固件组件。
+              board=$(cat /tmp/sysinfo/board_name 2>/dev/null || true)
+              if [ "$board" = hiveton,h5000m ] && [ "$backend" = nftables ] &&
+                 installed xray-core && /usr/bin/xray version >/dev/null 2>&1; then
+                  keep_xray=1
+                  echo "H5000M: 保留固件 Xray，仅补齐必要依赖"
+                  set -- main/*.ipk
+                  for pkg in chinadns-ng dns2socks tcping geoview; do
+                      installed "$pkg" && continue
+                      for file in depends/"$pkg"_*.ipk; do
+                          [ -f "$file" ] && set -- "$file" "$@"
+                      done
+                  done
+              else
+                  set -- depends/*.ipk main/*.ipk
+              fi
+              for pkg in $modules; do
+                  installed "$pkg" || set -- "$pkg" "$@"
+              done
+              opkg --noaction install "$@" || fail "依赖预检失败，请检查软件源和内核 $(uname -r) 的匹配情况"
+              opkg install "$@"
+              # 仅移除厂商隐藏列表中的 PassWall，保留 PassWall2 和其他菜单。
+              if [ "$board" = hiveton,h5000m ] && [ -f /etc/config/menuman ]; then
+                  hide=$(uci -q get menuman.app.hide || true)
+                  case " $hide " in
+                      *" luci-app-passwall "*)
+                          if [ -z "$(uci changes menuman)" ]; then
+                              backup=$(mktemp /root/menuman.before-passwall.XXXXXX)
+                              cp -p /etc/config/menuman "$backup"
+                              visible=$(printf '%s' " $hide " | sed 's/ luci-app-passwall / /;s/^ //;s/ $//')
+                              uci set menuman.app.hide="$visible"
+                              uci commit menuman
+                          else
+                              echo "Menuman 有未提交修改，请手动取消隐藏 PassWall"
+                          fi
+                          ;;
+                  esac
+              fi
           else
-              echo "Error: neither apk nor opkg was found."
-              exit 1
+              set -- main/*.apk
+              [ -f "$1" ] || fail "未找到 PassWall 安装包"
+              command -v apk >/dev/null 2>&1 || fail "此 APK 安装包需要 apk"
+              apk update
+              apk add --allow-untrusted depends/*.apk main/*.apk
           fi
-          # 最后替换，避免依赖安装将官方核心覆盖。包元数据保留源包版本。
-          tmp_xray="$(mktemp /usr/bin/.xray.XXXXXX)"
-          trap 'rm -f "$tmp_xray"' EXIT HUP INT TERM
-          cp ./xray/xray "$tmp_xray"
-          chmod 755 "$tmp_xray"
-          mv -f "$tmp_xray" /usr/bin/xray
-          trap - EXIT HUP INT TERM
-          /usr/bin/xray version
+          if [ "$keep_xray" = 0 ]; then
+              # 最后替换，避免依赖安装将官方核心覆盖。包元数据保留源包版本。
+              tmp_xray="$(mktemp /usr/bin/.xray.XXXXXX)"
+              trap 'rm -f "$tmp_xray"' EXIT HUP INT TERM
+              cp ./xray/xray "$tmp_xray"
+              chmod 755 "$tmp_xray"
+              mv -f "$tmp_xray" /usr/bin/xray
+              trap - EXIT HUP INT TERM
+              /usr/bin/xray version
+          fi
           if [ -x /etc/init.d/passwall ]; then
               /etc/init.d/passwall restart
           fi
           /etc/init.d/rpcd restart 2>/dev/null || true
           /etc/init.d/uhttpd restart 2>/dev/null || true
           INSTALL_SCRIPT
+            sh -n "$package_dir/install.sh"
             chmod +x "$package_dir/install.sh"
           done
 
@@ -292,7 +347,9 @@ jobs:
 
           Xray core: ${XRAY_TAG} (latest published release, including prereleases)
           Source: https://github.com/${XRAY_REPO}/releases/tag/${XRAY_TAG}
-          The installer replaces /usr/bin/xray after installing IPK/APK dependencies.
+          IPK detects fw4 or fw3 and checks dependencies before installation.
+          H5000M IPK with fw4 and a working xray-core keeps its existing core and skips optional bundles.
+          Other installations replace /usr/bin/xray with the bundled build.
           Package-manager metadata retains the dependency package version; use xray version to check the actual core.
           A later package-manager upgrade may replace this binary; rerun this installer to restore the bundled core.
 
@@ -304,7 +361,7 @@ jobs:
           - aarch64_generic: kenzok8/small ${KENZOK8_TAG_aarch64_generic}
           EOF
           if [ -f downloads/xray-sources.txt ]; then
-            printf '\nXray dependency package fallback sources (binary replaced with latest published Xray):\n' >> release_notes.md
+            printf '\nXray dependency package fallback sources:\n' >> release_notes.md
             cat downloads/xray-sources.txt >> release_notes.md
           fi
 
